@@ -60,6 +60,184 @@
 // - Everything 191ecaed66eea3b1's header lists under "Not established" holds here.
 
 
+// ---------------------------------------------------------------------------------------------------
+// Bindings: the translation's interface (README "Bindings").
+
+cbuffer UserData : register(b0, space0) { uint4 ud[2]; };   // ud[1].x table 0, .y table 1, .w Other(260)
+
+// The lists of host view slots the tables are read through, and the bytes (0, 4, 8, 12) the raw view at
+// each slot begins before the console's view.
+ByteAddressBuffer table_lists : register(t252, space1);
+ByteAddressBuffer view_shifts : register(t253, space1);
+
+// The immediate samplers, from the console's words (s[0:3] of each sample), numbered in the order the
+// translation numbers them.
+SamplerState samp_0 : register(s0, space0);               // 0x0, 0x00c00000, 0x18500000, 0 (table 0 +0x2c0)
+SamplerState samp_1 : register(s1, space0);               // 0x92, 0x00c00000, 0x14500000, 0
+SamplerState samp_2 : register(s2, space0);               // 0x92, 0x00c00000, 0x14000000, 0
+SamplerComparisonState samp_3 : register(s3, space0);     // 0x3092, 0x00c00000, 0x18500000, 0 (the compares)
+SamplerState samp_4 : register(s4, space0);               // 0x1b6, 0x00c00000, 0x14000000, 0
+#define SAMPLER_00000000_00c00000_18500000_00000000 samp_0
+#define SAMPLER_00000092_00c00000_14500000_00000000 samp_1
+#define SAMPLER_00000092_00c00000_14000000_00000000 samp_2
+#define SAMPLER_00003092_00c00000_18500000_00000000 samp_3
+#define SAMPLER_000001b6_00c00000_14000000_00000000 samp_4
+
+static const uint NULL_SLOT = 999999u;        // the heap's null slot
+static const uint TITLE_SLOTS_END = 606782u;  // the null slot that ends the title's slots
+static const uint HEAP_VIEW_SLOT = 606783u;   // the raw view of the title's graphics heap
+static const uint MAX_BYTE = 2147483584u;     // the translation's bound on a raw byte offset
+static const uint MAX_INDEX = 134217727u;     // and on a typed element index
+
+// The exchanges' words (the header: "The wave"), per site and console wave; cleared at the start, before a
+// barrier. xval: each thread's value at a first-lane read.
+groupshared uint xcount[18];
+groupshared uint xfirst[8];
+groupshared uint xmin[2];
+groupshared uint xmax[2];
+groupshared uint xval[128];
+
+// An order-preserving key of a float, and back: -0 below +0.
+uint fkey(float f) { uint b = asuint(f); return (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u); }
+uint funkey(uint k) { return (k & 0x80000000u) != 0u ? (k & 0x7fffffffu) : ~k; }
+
+
+// ---------------------------------------------------------------------------------------------------
+// Views. A view is named by its table (0: user data 4, 1: user data 5) and the byte offset of its
+// descriptor in the table, as the console loads it (s_load_dwordx4/x8 from s[4:5] or s[80:81]).
+
+uint table_base(uint t) { return t == 0u ? ud[1].x : ud[1].y; }
+// The word of the table's list for that descriptor (t252). No bound: the offset is below 2^29 by its
+// arithmetic and the list's view is a bounded one.
+uint list_word(uint t, uint b) { return table_lists.Load(((table_base(t) + b) >> 5u) << 2u); }
+// The bytes (0, 4, 8, 12) the raw view at a slot begins before the console's view (t253, a root view:
+// its index bounded).
+uint view_shift(uint e) { return view_shifts.Load(min(e, 2097151u) << 2u); }
+
+ByteAddressBuffer heap_bab(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
+Buffer<uint> heap_buffer(uint i) { Buffer<uint> r = ResourceDescriptorHeap[i]; return r; }
+RWBuffer<uint> heap_rwbuffer(uint i) { RWBuffer<uint> r = ResourceDescriptorHeap[i]; return r; }
+Texture2D<float4> heap_texture(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
+Texture2DArray<float4> heap_texture_array(uint i) { Texture2DArray<float4> r = ResourceDescriptorHeap[i]; return r; }
+RWTexture2D<float4> heap_rwtexture(uint i) { RWTexture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
+
+// Where the dwords of a read through a buffer view lie: (the heap slot, the dword index of the first).
+// e is the view's list word. A constant view (table 1 +0xc0, +0xe0, +0x100, +0x120; table 0 +0x840 ..
+// +0x8a0): with the word's top bit set its constants lie in the heap view at the word's low bits times
+// 16, else at byte 0 of the raw view at that slot. Every s_buffer_load in the program has a constant
+// offset (at most 1856): the byte offset is bounded only where it is added to the word's.
+uint2 cbv_at(uint e, uint off)
+{
+    bool placed = (e >> 31u) != 0u;
+    return uint2(min(placed ? HEAP_VIEW_SLOT : e, NULL_SLOT), (placed ? min((e << 4u) + off, MAX_BYTE) : off) >> 2u);
+}
+// A constant view read by an element index (buffer_load idxen at 0x168c, 0x4d14): the byte offset rounded
+// down to a dword, bounded.
+uint2 cbv_at_index(uint e, uint off)
+{
+    bool placed = (e >> 31u) != 0u;
+    return uint2(min(placed ? HEAP_VIEW_SLOT : e, NULL_SLOT), min((placed ? (e << 4u) : 0u) + (off & 0xfffffffcu), MAX_BYTE) >> 2u);
+}
+// A raw buffer view (table 1 +0x0, +0x20, +0x80; table 0 +0x60, +0x120, +0x140, +0x1e0, +0x220,
+// +0x260), sh its shift. At a byte offset the listing bounds (a constant, at most 1856; the tile list's
+// at 0x98-0xa0, at most 248): the offset plus the shift, which neither wraps nor reaches the bound.
+uint2 raw_const(uint e, uint sh, uint off) { return uint2(min(e, NULL_SLOT), (off + sh) >> 2u); }
+// At an offset made from a lane's value (buffer_load idxen): the wrap test and the bound as translated.
+uint2 raw_at(uint e, uint sh, uint off)
+{
+    uint x = off + sh;
+    return uint2(min(e, NULL_SLOT), min(x < sh ? off : x, MAX_BYTE) >> 2u);
+}
+uint view_dword(uint2 w, uint k) { return heap_bab(w.x).Load((w.y + k) << 2u); }
+
+// The element strides of the views read by index, as the translation takes them (the program's
+// resource list).
+static const uint STRIDE_0_60 = 32u;
+static const uint STRIDE_0_1e0 = 32u;
+static const uint STRIDE_0_220 = 4u;
+static const uint STRIDE_0_260 = 48u;
+
+// Typed views: table 0 +0xa0 (read), +0x780 (read and written).
+uint typed_x(uint e, uint i) { return heap_buffer(min(e, NULL_SLOT)).Load(min(i, MAX_INDEX)); }
+// The tile list is R32_UINT; its coordinates and flags are packed bits.
+uint typed_rw_x(uint e, uint i) { return heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)]; }
+void mark_tile(uint e, uint i) { InterlockedOr(heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)], 0x4000u); }
+
+// Textures from a table, and from the heap at a byte offset the code computes (s_load from s[6:7] at
+// 0x30f0, 0x6774: a constant of table 0 +0x880 shifted left 5 at 0x30ec, 0x6770): one bound on the slot.
+Texture2D<float4> tex(uint e) { return heap_texture(min(e, NULL_SLOT)); }
+Texture2DArray<float4> tex_array(uint e) { return heap_texture_array(min(e, NULL_SLOT)); }
+RWTexture2D<float4> rwtex(uint e) { return heap_rwtexture(min(e, NULL_SLOT)); }
+Texture2D<float4> heap_tex(uint x) { return heap_texture(min(x >> 5u, TITLE_SLOTS_END)); }
+
+// ---------------------------------------------------------------------------------------------------
+// The console's operations, as the translation computes them (larp-shader emit/lower.rs).
+
+float fadd(float a, float b) { precise float r = a + b; return r; }
+float fsub(float a, float b) { precise float r = a - b; return r; }
+float fmul(float a, float b) { precise float r = a * b; return r; }
+float fneg(float a) { precise float r = -0.0f - a; return r; }
+float fmad(float a, float b, float c) { precise float r = mad(a, b, c); return r; }
+// v_mul_legacy_f32: 0 times anything is +0.
+float mul_legacy(float a, float b) { precise float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
+// v_max_f32 / v_min_f32: -0 orders below +0.
+float vmax(float a, float b)
+{
+    precise float r = max(a, b);
+    uint ia = asuint(a), ib = asuint(b);
+    return ((ia | ib) & 0x7fffffffu) == 0u ? asfloat(ia & ib) : r;
+}
+float vmin(float a, float b)
+{
+    precise float r = min(a, b);
+    uint ia = asuint(a), ib = asuint(b);
+    return ((ia | ib) & 0x7fffffffu) == 0u ? asfloat(ia | ib) : r;
+}
+// Where the two zeros of opposite sign cannot both come (0x...: the header, "Float forms").
+float pmax(float a, float b) { precise float r = max(a, b); return r; }
+float pmin(float a, float b) { precise float r = min(a, b); return r; }
+// v_max_f32 of +0 and x: +0 for -0, +0, a NaN and every x below 0.
+float max_zero(float x) { precise float r = x > 0.0f ? x : 0.0f; return r; }
+bool is_nan(float x) { return (asuint(x) & 0x7fffffffu) > 0x7f800000u; }
+// v_med3_f32: with a NaN among them, the least of the three.
+float med3_f32(float a, float b, float c)
+{
+    precise float lo = min(a, b);
+    precise float hi = max(a, b);
+    precise float median = max(lo, min(hi, c));
+    precise float least = min(lo, c);
+    return (is_nan(a) || is_nan(b) || is_nan(c)) ? least : median;
+}
+float rcp_(float a) { precise float r = 1.0f / a; return r; }
+float rsq_(float a) { precise float r = rsqrt(a); return r; }
+float sqrt_(float a) { precise float r = sqrt(a); return r; }
+float exp2_(float a) { precise float r = exp2(a); return r; }
+float log2_(float a) { precise float r = log2(a); return r; }
+float trunc_(float a) { precise float r = trunc(a); return r; }
+// v_fract_f32: never 1.0.
+float fract_(float a) { precise float r = frac(a); return r >= 1.0f ? asfloat(0x3f7fffffu) : r; }
+// v_sin_f32 / v_cos_f32 of an angle in turns.
+float sin_turns(float x)
+{
+    precise float part = (x == 0.0f) ? x : x - round(x);
+    precise float r = sin(part * 6.28318548f);
+    return abs(part) == 0.5f ? 0.0f : r;
+}
+float cos_turns(float x)
+{
+    precise float part = (x == 0.0f) ? x : x - round(x);
+    precise float r = cos(part * 6.28318548f);
+    return abs(part) == 0.25f ? 0.0f : r;
+}
+uint bfe_u32(uint a, uint off, uint w)
+{
+    uint m = w >= 32u ? 0xffffffffu : ((1u << (w & 31u)) - 1u);
+    return (a >> (off & 31u)) & m;
+}
+int med3_i32_(int a, int b, int c) { int lo = min(a, b), hi = max(a, b); return max(lo, min(hi, c)); }
+uint med3_i32(uint a, uint b, uint c) { return uint(med3_i32_(int(a), int(b), int(c))); }
+uint mul_hi_u32(uint a, uint b) { return uint((uint64_t(a) * uint64_t(b)) >> 32u); }
+
 
 [numthreads(128, 1, 1)]
 void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
@@ -232,6 +410,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
     if (live) {
         { uint2 w = raw_const(e_1_80, sh_1_80, 68u); s76 = view_dword(w, 0u); s77 = view_dword(w, 1u); s78 = view_dword(w, 2u); s79 = view_dword(w, 3u); } // 00104
         { uint2 w = raw_const(e_0_140, sh_0_140, 1520u); s88 = view_dword(w, 0u); } // 0010c
+        if (ex) v6 = v0 << (0x1u & 31u); // 0011c
         s7 = 0x0u; // 00124
         if (ex) v0 = s87 + v1; // 00128
         if (ex) v5 = asuint(float(v0)); // 0012c
